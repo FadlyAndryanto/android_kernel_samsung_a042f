@@ -1,0 +1,93 @@
+name: Build Kernel
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: a04e-release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-gnu-
+  CLANG_TRIPLE: aarch64-linux-gnu
+  DEFCONFIG: a04e_defconfig
+  KCFLAGS: "-w -Wno-section-mismatch"
+  CLANG_VERSION: r383902
+  CLANG_ROOT: /tmp/clang
+  DEBIAN_FRONTEND: noninteractive
+  TERM: dumb
+
+jobs:
+  build:
+    name: Build A04e kernel
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Setup dependencies & Clang
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev device-tree-compiler \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+
+          mkdir -p "$CLANG_ROOT"
+          curl -fsSL --retry 5 --retry-delay 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-${CLANG_VERSION}.tar.gz" |
+            tar -xz -C "$CLANG_ROOT"
+          chmod +x "${CLANG_ROOT}/bin/"*
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          export PATH="${CLANG_ROOT}/bin:$PATH"
+
+          make O=out "$DEFCONFIG" CC=clang HOSTCC=clang HOSTCXX=clang++
+          make -j"$(nproc)" O=out CC=clang HOSTCC=clang HOSTCXX=clang++
+
+      - name: Pack & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(make -s kernelversion)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          ZIP="AnyKernel3-a04e-${VERSION}-${SHORT_SHA}.zip"
+
+          if [[ -f out/arch/arm64/boot/Image.gz ]]; then
+            IMG=out/arch/arm64/boot/Image.gz
+          elif [[ -f out/arch/arm64/boot/Image ]]; then
+            gzip -9 -c out/arch/arm64/boot/Image > out/arch/arm64/boot/Image.gz
+            IMG=out/arch/arm64/boot/Image.gz
+          else
+            echo "No kernel image produced." >&2
+            exit 1
+          fi
+
+          git clone --depth=1 https://github.com/fadlyandryanto/AnyKernel3.git ak3
+          cp "$IMG" ak3/Image.gz
+          (cd ak3 && zip -r9 "../${ZIP}" . -x ".git/*" ".github/*" "README.md" ".gitignore")
+
+          TAG="a04e-latest"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$ZIP" \
+            --title "a04e — ${VERSION} (${SHORT_SHA})" \
+            --notes "**Kernel:** \`${VERSION}\`
+          **Commit:** [\`${SHORT_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
+          **Build:** #${GITHUB_RUN_NUMBER}
+
+          Flash via AnyKernel3 in a custom recovery (TWRP / OrangeFox)." \
+            --latest
